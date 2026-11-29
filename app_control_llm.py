@@ -96,9 +96,7 @@ pagina = st.sidebar.radio(
     "Navegación:",
     [
         "📈 1. Simulador en Tiempo Real y QoS",
-        "🧪 2. Identificación (Ensayo Escalón)",
-        "📐 3. Arquitectura y Marco Matemático",
-        "🌐 4. Análisis del Modelo IoT"
+        "🧪 2. Identificación (Ensayo Escalón)"
     ]
 )
 
