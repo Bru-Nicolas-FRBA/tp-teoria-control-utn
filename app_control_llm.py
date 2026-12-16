@@ -42,7 +42,7 @@ class DockerActuator:
 CASOS_SINTONIZACION = {
     "1. Óptimo (Amortiguado - ess = 0)": {
         "kp": 0.012, "ki": 0.005, "kd": 0.002,
-        "desc": "Respuesta equilibrada (ζ ≈ 0.707). Elimina el error estacionario sin sobrepaso excesivo ni amplificar el jitter del SO."
+        "desc": "Respuesta equilibrada (ζ ≈ 0.88). Elimina el error estacionario (ess = 0) sin sobrepaso excesivo ni amplificar el jitter del SO."
     },
     "2. Solo Proporcional (Ki=0, Kd=0) -> Error Estacionario": {
         "kp": 0.012, "ki": 0.000, "kd": 0.000,
@@ -142,7 +142,7 @@ if pagina == "📈 1. Simulador en Tiempo Real y QoS":
     st.title("📈 Sistema de Control de Lazo Cerrado para Regulación de Latencia en Inferencia LLM")
     st.markdown("""
     **Variable Controlada (VC):** Latencia TTFT [ms] | **Variable Manipulada (VM):** Cuota de CPU en Docker (`--cpus`).  
-    El sistema corre **en tiempo real** con todas las señales separadas para observar el desequilibrio ante perturbaciones, las **fallas de QoS** y el aporte de cada constante ($K_p, K_i, K_d$).
+    El sistema corre **en tiempo real** con todas las señales separadas para observar el desequilibrio ante perturbaciones, las **fallas de QoS**, el aporte de cada constante ($K_p, K_i, K_d$) y el **error en estado estable ($e_{ss}$)**.
     """)
 
     # --- BOTONERA EN TIEMPO REAL ---
@@ -210,19 +210,49 @@ if pagina == "📈 1. Simulador en Tiempo Real y QoS":
 
         # 3. DINÁMICA DE LA PLANTA (Motor LLM + Cgroups + KV Cache)
         tokens_no_cacheados = tokens_prompt * (1.0 - cache_hit_ratio)
-        throughput_cpu = 2200.0 * cpu_aplicada
-        t_prefill_ms = (tokens_no_cacheados / throughput_cpu) * 1000.0
-        t_cola_ms = ((rps_total ** 1.35) * 12.0) / cpu_aplicada
         rtt_red_ms = 15.0
 
-        kv_util = float(np.clip((rps_total * tokens_prompt) / (32000.0 * np.sqrt(cpu_aplicada)) * 100.0, 5.0, 99.0))
-        penalidad_preemption = 120.0 if kv_util > 90.0 else 0.0
+        def evaluar_ttft_equilibrio(u_cpu: float) -> float:
+            throughput_cpu = 2200.0 * u_cpu
+            t_prefill = (tokens_no_cacheados / throughput_cpu) * 1000.0
+            t_cola = ((rps_total ** 1.35) * 12.0) / u_cpu
+            kv_u = float(np.clip((rps_total * tokens_prompt) / (32000.0 * np.sqrt(u_cpu)) * 100.0, 5.0, 99.0))
+            penalidad = 120.0 if kv_u > 90.0 else 0.0
+            return rtt_red_ms + t_cola + t_prefill + penalidad
 
-        ttft_estacionario = rtt_red_ms + t_cola_ms + t_prefill_ms + penalidad_preemption
+        kv_util = float(np.clip((rps_total * tokens_prompt) / (32000.0 * np.sqrt(cpu_aplicada)) * 100.0, 5.0, 99.0))
+        ttft_estacionario = evaluar_ttft_equilibrio(cpu_aplicada)
+
         alpha = 0.31
         ruido_sensor = np.random.normal(0, 3.5)
         nueva_latencia = (1 - alpha) * latencia_medida + alpha * ttft_estacionario + ruido_sensor
         st.session_state.current_ttft = max(20.0, nueva_latencia)
+
+        # 4. CÁLCULO DEL ERROR EN ESTADO ESTABLE (e_ss = lim t->∞ E(t))
+        if modo_operacion == "Lazo Abierto (Manual)":
+            # Sistema Tipo 0 sin realimentación: converge a ttft_estacionario(cpu_manual)
+            error_ss = setpoint_ttft - evaluar_ttft_equilibrio(cpu_manual)
+        elif ki > 0:
+            # Sistema Tipo 1 (con integrador): e_ss = 0 salvo saturación física del actuador [0.25, 4.0]
+            y_min_sat = evaluar_ttft_equilibrio(4.0)
+            y_max_sat = evaluar_ttft_equilibrio(0.25)
+            if setpoint_ttft < y_min_sat:
+                error_ss = setpoint_ttft - y_min_sat
+            elif setpoint_ttft > y_max_sat:
+                error_ss = setpoint_ttft - y_max_sat
+            else:
+                error_ss = 0.0
+        else:
+            # Lazo Cerrado Solo Proporcional (ki == 0 -> Sistema Tipo 0): e_ss ≠ 0
+            y_low, y_high = 20.0, 2500.0
+            for _ in range(28):
+                y_mid = 0.5 * (y_low + y_high)
+                u_mid = float(np.clip(1.5 - kp * (setpoint_ttft - y_mid), 0.25, 4.0))
+                if y_mid - evaluar_ttft_equilibrio(u_mid) < 0:
+                    y_low = y_mid
+                else:
+                    y_high = y_mid
+            error_ss = setpoint_ttft - 0.5 * (y_low + y_high)
 
         en_falla_qos = st.session_state.current_ttft > qos_max
 
@@ -232,6 +262,7 @@ if pagina == "📈 1. Simulador en Tiempo Real y QoS":
             "Umbral_QoS": qos_max,
             "TTFT_Actual_ms": round(st.session_state.current_ttft, 1),
             "Error_ms": round(error, 1),
+            "Error_SS_ms": round(error_ss, 1),
             "CPU_Cores": round(cpu_aplicada, 2),
             "KV_Cache_Util": round(kv_util, 1),
             "Accion_P": round(p_term, 3),
@@ -254,7 +285,7 @@ if pagina == "📈 1. Simulador en Tiempo Real y QoS":
     ult = st.session_state.history[-1]
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Retroalimentación Ym(k)", f"{ult['TTFT_Actual_ms']} ms", f"{round(ult['TTFT_Actual_ms'] - setpoint_ttft, 1):+.1f} ms vs Ref", delta_color="inverse")
-    m2.metric("Señal de Error E(k)", f"{ult['Error_ms']:+.1f} ms", "R(k) - Ym(k)")
+    m2.metric("Error Instantáneo E(k)", f"{ult['Error_ms']:+.1f} ms", f"ess: {ult['Error_SS_ms']:+.1f} ms")
     m3.metric("Salida Controlador U(k)", f"{ult['CPU_Cores']} Cores", f"KV Cache: {ult['KV_Cache_Util']}%")
     m4.metric("Perturbación Z(k)", f"{ult['RPS_Total']} RPS", f"Ráfaga +{ult['Rafaga_Activa']} ({st.session_state.perturb_remaining}s)" if st.session_state.perturb_remaining > 0 else "Carga Base")
 
@@ -265,17 +296,18 @@ if pagina == "📈 1. Simulador en Tiempo Real y QoS":
     else:
         m5.success("✅ **QoS NORMAL (OK)**\nSistema en Equilibrio")
 
-    # --- 6 GRÁFICOS INDEPENDIENTES APILADOS ---
+    # --- 7 GRÁFICOS INDEPENDIENTES APILADOS ---
     df_h = pd.DataFrame(st.session_state.history)
     fig = make_subplots(
-        rows=6, cols=1, shared_xaxes=True, vertical_spacing=0.045,
+        rows=7, cols=1, shared_xaxes=True, vertical_spacing=0.04,
         subplot_titles=(
             "1. Valor de Referencia R(k) — Setpoint [ms]",
             "2. Señal de Retroalimentación / Variable Controlada Ym(k) y Umbral QoS [ms]",
-            "3. Señal de Error E(k) = R(k) - Ym(k) [ms]",
+            "3. Señal de Error Instantánea E(k) = R(k) - Ym(k) [ms]",
             "4. Salida del Controlador U(k) — Variable Manipulada [vCPU Cores en Docker]",
             "5. Desglose de Corrección por Constante: P(k), I(k) y D(k) [Δ Cores]",
-            "6. Señal de Perturbación Z(k) — Tráfico Concurrente Total [Req/s]"
+            "6. Señal de Perturbación Z(k) — Tráfico Concurrente Total [Req/s]",
+            "7. Error en Estado Estable ess = lim(t→∞) E(t) [ms] (Régimen Permanente)"
         )
     )
 
@@ -289,9 +321,9 @@ if pagina == "📈 1. Simulador en Tiempo Real y QoS":
     if len(df_fallas) > 0:
         fig.add_trace(go.Scatter(x=df_fallas["Paso"], y=df_fallas["TTFT_Actual_ms"], name="Falla QoS", mode="markers", marker=dict(color="red", size=10, symbol="x")), row=2, col=1)
 
-    # 3. Error
+    # 3. Error instantáneo
     fig.add_hline(y=0, line_dash="dot", line_color="#7f8c8d", row=3, col=1)
-    fig.add_trace(go.Scatter(x=df_h["Paso"], y=df_h["Error_ms"], name="Error E(k)", line=dict(color="#f39c12", width=2), fill="tozeroy", fillcolor="rgba(243, 156, 18, 0.15)"), row=3, col=1)
+    fig.add_trace(go.Scatter(x=df_h["Paso"], y=df_h["Error_ms"], name="Error Instantáneo E(k)", line=dict(color="#f39c12", width=2), fill="tozeroy", fillcolor="rgba(243, 156, 18, 0.15)"), row=3, col=1)
 
     # 4. Salida Controlador
     fig.add_trace(go.Scatter(x=df_h["Paso"], y=df_h["CPU_Cores"], name="Salida Controlador U(k)", line=dict(color="#16a085", width=2.5, shape="hv"), fill="tozeroy", fillcolor="rgba(22, 160, 133, 0.15)"), row=4, col=1)
@@ -315,9 +347,10 @@ if pagina == "📈 1. Simulador en Tiempo Real y QoS":
     fig.update_yaxes(title_text="Cores", range=[0, 4.3], row=4, col=1)
     fig.update_yaxes(title_text="Δ Cores", row=5, col=1)
     fig.update_yaxes(title_text="Req/s", row=6, col=1)
-    fig.update_xaxes(title_text="Tiempo en línea (ciclos de 1s)", row=6, col=1)
+    fig.update_yaxes(title_text="ms", row=7, col=1)
+    fig.update_xaxes(title_text="Tiempo en línea (ciclos de 1s)", row=7, col=1)
 
-    fig.update_layout(height=1080, margin=dict(l=20, r=20, t=40, b=20), legend=dict(orientation="h", y=1.02, x=0))
+    fig.update_layout(height=1240, margin=dict(l=20, r=20, t=40, b=20), legend=dict(orientation="h", y=1.02, x=0))
     st.plotly_chart(fig, use_container_width=True)
 
     with st.expander("📄 Ver Tabla de Registro Discreto de Todas las Señales"):
