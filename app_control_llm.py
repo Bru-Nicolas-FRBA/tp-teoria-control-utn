@@ -305,6 +305,10 @@ if pagina == "📈 1. Simulador en Tiempo Real y QoS":
     # 6. Perturbación
     fig.add_trace(go.Scatter(x=df_h["Paso"], y=df_h["RPS_Total"], name="Perturbación Z(k) [RPS]", line=dict(color="#e67e22", width=2.5, shape="hv"), fill="tozeroy", fillcolor="rgba(230, 126, 34, 0.15)"), row=6, col=1)
 
+    # 7. Error en Estado Estable (ess)
+    fig.add_hline(y=0, line_dash="dot", line_color="#27ae60", row=7, col=1)
+    fig.add_trace(go.Scatter(x=df_h["Paso"], y=df_h["Error_SS_ms"], name="Error Estado Estable (ess)", line=dict(color="#8e44ad", width=2.8, shape="hv"), fill="tozeroy", fillcolor="rgba(142, 68, 173, 0.15)"), row=7, col=1)
+
     fig.update_yaxes(title_text="ms", row=1, col=1)
     fig.update_yaxes(title_text="ms", row=2, col=1)
     fig.update_yaxes(title_text="ms", row=3, col=1)
